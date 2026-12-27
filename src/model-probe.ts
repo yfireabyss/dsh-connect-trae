@@ -37,6 +37,7 @@
  */
 import { describeTraeFailure } from './solo-bridge.ts'
 import type { TraeChatResult } from './upstream.ts'
+import { isTraeRateLimitBody } from './trae-rate-limit.ts'
 
 /** How one model answered. */
 export type TraeProbeVerdict =
@@ -141,11 +142,11 @@ export function classifyProbeResult(result: TraeChatResult, outputSeen: boolean)
       : { verdict: 'unknown', detail: 'the stream ended without any output' }
   }
   const message = result.message.trim() === '' ? `HTTP ${result.status}` : result.message
-  // Issue #149: the new gateway can answer HTTP 403 with `4011
-  // access_rejected`. That is a route/policy refusal, not a rejected login.
-  // Check the upstream code before the generic 401/403 branch so the account
-  // pool cools down and retries instead of permanently excluding the account.
-  if (/"code"\s*:\s*4011\b/u.test(message) || /access_rejected/iu.test(message)) {
+  // The new gateway can answer HTTP 401/403 with `4011 access_rejected`.
+  // That is a route/policy throttle, not a rejected login. Check the upstream
+  // code before the generic 401/403 branch so the account pool cools down and
+  // retries instead of permanently excluding the account.
+  if (isTraeRateLimitBody(message)) {
     return { verdict: 'rate_limited', detail: message }
   }
   if (result.kind === 'authentication' || result.status === 401 || result.status === 403) {

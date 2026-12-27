@@ -781,7 +781,7 @@ const CHECKIN_CACHE_MS = 10 * 60_000
  * works, and the honest recovery is a re-login (which the card offers), not a
  * silent retry every half hour.
  */
-const POOL_OUTCOME_BY_KIND: Readonly<Record<TraeUpstreamErrorKind, TraePoolOutcome>> = {
+export const POOL_OUTCOME_BY_KIND: Readonly<Record<TraeUpstreamErrorKind, TraePoolOutcome>> = {
   authentication: 'credential-rejected',
   hard_credit: 'out-of-credit',
   soft_rate: 'rate-limited',

@@ -65,6 +65,27 @@ describe('TraeRawChatUpstreamClient', () => {
     })
   })
 
+  it('treats HTTP 401/403 + 4011 access_rejected as soft_rate, not authentication', async () => {
+    for (const status of [401, 403]) {
+      const body = JSON.stringify({ code: 4011, message: 'access_rejected [U002]' })
+      const fetchImpl = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(body, { status }))
+      const client = new TraeRawChatUpstreamClient({ credential: async () => credential, identity: async () => identity, config, fetchImpl })
+      await expect(client.chatStream(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }))).resolves.toMatchObject({
+        ok: false, status: 429, kind: 'soft_rate', message: body,
+      })
+    }
+  })
+
+  it('keeps a bare HTTP 401/403 without 4011 in the authentication bucket', async () => {
+    for (const status of [401, 403]) {
+      const fetchImpl = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response('{"code":1001,"message":"invalid token"}', { status }))
+      const client = new TraeRawChatUpstreamClient({ credential: async () => credential, identity: async () => identity, config, fetchImpl })
+      await expect(client.chatStream(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }))).resolves.toMatchObject({
+        ok: false, status, kind: 'authentication',
+      })
+    }
+  })
+
   it('rejects malformed local requests without network access', async () => {
     const fetchImpl = vi.fn()
     const client = new TraeRawChatUpstreamClient({ credential: async () => credential, identity: async () => identity, config, fetchImpl: fetchImpl as unknown as typeof fetch })

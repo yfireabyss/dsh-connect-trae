@@ -33,6 +33,7 @@ import { buildTraeHeaders, traeEndpoint, TRAE_CN_AGENT_TASK_PATH } from './proto
 import { normalizeTraeToolSchema } from './raw-chat.ts'
 import { regionOfCredential } from './region.ts'
 import type { TraeChatResult, TraeUpstreamErrorKind } from './upstream.ts'
+import { isTraeRateLimitBody } from './trae-rate-limit.ts'
 
 const TRAE_AGENT_V3_ORIGIN = 'https://api5-normal.mchost.guru'
 const TRAE_AGENT_V3_UPLOAD_URL_PATH = '/api/ide/v1/get_resource_upload_url'
@@ -972,12 +973,10 @@ function classifyAgentV3Failure(status: number, body: string): { status: number;
   let code: unknown
   try { code = (JSON.parse(body) as Record<string, unknown>)['code'] } catch { /* non-JSON refusal */ }
   if (code === 1001 || code === '1001') return { status: 401, kind: 'authentication' }
-  // Issue #149: the new gateway answers HTTP 403 + 4011/access_rejected for a
-  // policy/route refusal. It is not an expired login and must not permanently
-  // exclude the account from the pool.
-  if (status === 403 && (code === 4011 || code === '4011' || /access_rejected/i.test(body))) {
-    return { status: 429, kind: 'soft_rate' }
-  }
+  // The new gateway answers HTTP 401/403 + 4011/access_rejected for a
+  // policy/route throttle. It is not an expired login and must not permanently
+  // exclude the account from the pool (shared classifier with every route).
+  if (isTraeRateLimitBody(body)) return { status: 429, kind: 'soft_rate' }
   if (status === 401) return { status, kind: 'authentication' }
   if (status === 403) return { status, kind: 'client' }
   if (status === 402) return { status, kind: 'hard_credit' }

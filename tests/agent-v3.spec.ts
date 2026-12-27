@@ -625,6 +625,24 @@ describe('agent-v3 fallbacks and errors', () => {
     expect(result).toMatchObject({ ok: false, status: 429, kind: 'soft_rate' })
   })
 
+  it('does not misclassify HTTP 401 access_rejected as a rejected login', async () => {
+    const { fetchImpl } = recordingFetch(() => new Response(
+      JSON.stringify({ code: 4011, message: 'access_rejected [U002]' }),
+      { status: 401, headers: { 'content-type': 'application/json' } },
+    ))
+    const client: TraeAgentV3Client = {
+      options: { credential: async () => credential, identity: async () => identity, route: 'solo' },
+      fetchImpl,
+    }
+    const result = await runTraeAgentV3Chat(
+      client,
+      JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+      undefined,
+      'deepseek-v4.1-flash',
+    )
+    expect(result).toMatchObject({ ok: false, status: 429, kind: 'soft_rate' })
+  })
+
   it('maps a non-2xx 1001 refusal to authentication', async () => {
     const { fetchImpl } = recordingFetch(() => new Response(
       JSON.stringify({ code: 1001, message: 'not able to authenticate you' }),
@@ -648,6 +666,15 @@ describe('agent-v3 fallbacks and errors', () => {
       ok: false,
       status: 403,
       kind: 'client',
+      message: '{"code":4011,"message":"access_rejected [U002]"}',
+    }, false)).toMatchObject({ verdict: 'rate_limited' })
+  })
+
+  it('keeps a raw 401 access_rejected probe in the rate-limited bucket', () => {
+    expect(classifyProbeResult({
+      ok: false,
+      status: 401,
+      kind: 'authentication',
       message: '{"code":4011,"message":"access_rejected [U002]"}',
     }, false)).toMatchObject({ verdict: 'rate_limited' })
   })

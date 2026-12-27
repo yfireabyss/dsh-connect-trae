@@ -6,6 +6,7 @@ import { buildTraeRawChatDraft, TRAE_RAW_CHAT_V2_PATH, type RawChatMessage, type
 import { traeRawChatExtraInfo, type TraeRawChatRuntimeConfig } from './raw-runtime-config.ts'
 import { describeFetchError } from './fetch-error.ts'
 import type { TraeChatResult, TraeUpstreamErrorKind } from './upstream.ts'
+import { classifyTraeGatewayFailure } from './trae-rate-limit.ts'
 
 export interface TraeRawChatConfig {
   model: string
@@ -36,15 +37,6 @@ export function classifyTraeRawChatFailure(message: string): TraeRawChatFailureR
   if (/schema|field|parameter|invalid|missing|required|parse/i.test(text)) return 'schema'
   if (/^Trae Raw Chat returned HTTP \d{3}$/i.test(text)) return 'generic-http'
   return 'other'
-}
-
-function errorKind(status: number): TraeUpstreamErrorKind {
-  if (status === 401 || status === 403) return 'authentication'
-  if (status === 402) return 'hard_credit'
-  if (status === 429) return 'soft_rate'
-  if (status === 404) return 'not_found'
-  if (status >= 500) return 'server'
-  return 'client'
 }
 
 /**
@@ -104,6 +96,7 @@ export class TraeRawChatUpstreamClient {
     }
     if (response.ok) return { ok: true, response }
     const text = (await response.text()).slice(0, 1024)
-    return { ok: false, status: response.status, kind: errorKind(response.status), message: text || `Trae Raw Chat returned HTTP ${response.status}` }
+    const classified = classifyTraeGatewayFailure(response.status, text)
+    return { ok: false, status: classified.status, kind: classified.kind, message: text || `Trae Raw Chat returned HTTP ${response.status}` }
   }
 }

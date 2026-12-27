@@ -10,6 +10,7 @@ import { assertSupportedRegion, REGION_GATEWAYS, TRAE_ENTERPRISE_HOST, regionOfC
 import { parseReasoningCapability, type TraeReasoningCapability } from './reasoning.ts'
 import { describeFetchError } from './fetch-error.ts'
 import type { TraeChatResult, TraeSessionUsage, TraeUpstreamErrorKind } from './upstream.ts'
+import { classifyTraeGatewayFailure } from './trae-rate-limit.ts'
 
 /**
  * Wire name of the default SOLO chat function.
@@ -107,15 +108,6 @@ export const TRAE_AGENT_V3_DIRECTORY_FUNCTIONS = ['solo_agent'] as const
  * enterprise and international routes.
  */
 export const TRAE_SESSION_USAGE_PATH = '/api/v1/commercial/get_session_usage'
-
-function classify(status: number): TraeUpstreamErrorKind {
-  if (status === 401 || status === 403) return 'authentication'
-  if (status === 402) return 'hard_credit'
-  if (status === 429) return 'soft_rate'
-  if (status === 404) return 'not_found'
-  if (status >= 500) return 'server'
-  return 'client'
-}
 
 function finitePositive(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
@@ -589,7 +581,8 @@ export class TraeSoloUpstreamClient {
       reasoningEffort: JSON.parse(prepared)['reasoning_effort'],
       body: text,
     })
-    return { ok: false, status: response.status, kind: classify(response.status), message: text || `Trae SOLO returned HTTP ${response.status}` }
+    const classified = classifyTraeGatewayFailure(response.status, text)
+    return { ok: false, status: classified.status, kind: classified.kind, message: text || `Trae SOLO returned HTTP ${response.status}` }
   }
 
   /**
