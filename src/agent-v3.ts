@@ -62,6 +62,162 @@ const AGENT_V3_AVAILABLE_TOOL_SLOTS = 16
  * reported as a client-side context overflow so the host can compact instead.
  */
 export const AGENT_V3_MAX_PROMPT_BYTES = 524288
+/** 裁剪目标字节数：留出 24 KiB 余量，避免卡在硬边界上。 */
+export const AGENT_V3_PROMPT_TARGET_BYTES = 500_000
+
+/** 取构建后请求体里扁平化 prompt 的 UTF-8 字节数。 */
+function agentV3PromptBytesOf(body: Record<string, unknown>): number {
+  const userInput = body['user_input'] as { messages?: Array<{ text_content?: unknown }> } | undefined
+  return Buffer.byteLength(String(userInput?.messages?.[0]?.text_content ?? ''))
+}
+
+/**
+ * 把 messages 裁剪到 prompt 预算之内：system 消息永远保留，从最早的对话开始丢弃，
+ * 直到估算字节落到目标以下。带 tool_calls 的 assistant 被丢弃时，与之配对的
+ * tool 结果一并丢弃，避免留下孤立的工具结果。至少保留最后一条非 system 消息
+ * 以外的对话不会被删空；若单条最近消息本身就超预算，返回 dropped=0 由调用方拒绝。
+ *
+ * 这里做的是「按字节预算裁剪」而不是让 DSH 压缩：网关 512 KiB 是请求体字节上限，
+ * 与模型 1M token 上下文窗口不是同一把尺，DSH 的 token 估算（字符数 ÷ 4）在
+ * 中文内容下会比字节数晚撞线约 12 倍，等不到它自动压缩请求就已经被拒。
+ */
+export function trimMessagesToPromptBudget(
+  messages: readonly unknown[],
+  measure: (msgs: readonly unknown[]) => number,
+  targetBytes: number,
+): { messages: unknown[]; dropped: number } {
+  const isSystem = (raw: unknown): boolean => {
+    const record = asRecord(raw)
+    return record !== undefined && SYSTEM_ROLES.has(asString(record['role']).trim().toLowerCase())
+  }
+  const toolCallIdsOf = (raw: unknown): Set<string> => {
+    const ids = new Set<string>()
+    const record = asRecord(raw)
+    if (record === undefined) return ids
+    const calls: unknown[] = []
+    if (Array.isArray(record['tool_calls'])) calls.push(...(record['tool_calls'] as unknown[]))
+    if (record['function_call'] !== undefined) calls.push({ id: record['tool_call_id'], function: record['function_call'] })
+    for (const rawCall of calls) {
+      const call = asRecord(rawCall)
+      if (call !== undefined) { const id = asString(call['id'] ?? call['call_id']); if (id !== '') ids.add(id) }
+    }
+    return ids
+  }
+
+  const kept = [...messages]
+  let dropped = 0
+  for (let guard = 0; guard < 512; guard += 1) {
+    const positions: number[] = []
+    for (let i = 0; i < kept.length; i += 1) if (!isSystem(kept[i])) positions.push(i)
+    if (positions.length <= 1) break
+    const exact = measure(kept)
+    if (exact < targetBytes) break
+    // 估算要丢掉的字节数（按 JSON 体积，留 10% 余量），从最早的消息开始丢。
+    const over = exact - targetBytes
+    let droppedBytes = 0
+    const dropIndices: number[] = []
+    for (const pos of positions) {
+      if (positions.length - dropIndices.length <= 1) break
+      droppedBytes += Buffer.byteLength(JSON.stringify(kept[pos] ?? ''))
+      dropIndices.push(pos)
+      if (droppedBytes >= over * 1.1) break
+    }
+    if (dropIndices.length === 0) break
+    const removedIds = new Set<string>()
+    for (const pos of dropIndices) for (const id of toolCallIdsOf(kept[pos])) removedIds.add(id)
+    for (let i = dropIndices.length - 1; i >= 0; i -= 1) kept.splice(dropIndices[i]!, 1)
+    if (removedIds.size > 0) {
+      for (let i = kept.length - 1; i >= 0; i -= 1) {
+        const record = asRecord(kept[i])
+        if (record === undefined) continue
+        const role = asString(record['role']).trim().toLowerCase()
+        if (role !== 'tool' && role !== 'function') continue
+        const id = asString(record['tool_call_id'] ?? record['call_id'])
+        if (id !== '' && removedIds.has(id)) kept.splice(i, 1)
+      }
+    }
+    dropped += dropIndices.length
+  }
+  // 最后只剩一条非 system 消息仍然超预算时（例如用户一次贴了超大文件），
+  // 只截断这一条的内容（保留头尾），而不是把整次请求拒掉。
+  if (measure(kept) >= targetBytes) {
+    const index = kept.findIndex((raw) => !isSystem(raw))
+    if (index >= 0) {
+      const record = asRecord(kept[index])
+      if (record !== undefined) {
+        const truncated = truncateOversizedMessage(kept[index]!, (current) => {
+          const candidate = kept.with(index, current)
+          return measure(candidate)
+        }, targetBytes)
+        if (truncated !== undefined) {
+          kept[index] = truncated
+          dropped += 0
+        }
+      }
+    }
+  }
+  return { messages: kept, dropped }
+}
+
+/** 把一条消息的文本内容保留头尾、截断中间，直到 measure 低于 targetBytes。 */
+function truncateOversizedMessage(
+  raw: unknown,
+  measureWith: (candidate: unknown) => number,
+  targetBytes: number,
+): unknown | undefined {
+  const record = asRecord(raw)
+  if (record === undefined) return undefined
+  const content = record['content']
+  const textOf = (value: unknown): string | undefined => {
+    if (typeof value === 'string') return value
+    if (Array.isArray(value)) {
+      const positions: number[] = []
+      for (let index = 0; index < value.length; index += 1) {
+        const part = asRecord(value[index])
+        if (part !== undefined && TEXT_PART_TYPES.has(asString(part['type']).toLowerCase()) && typeof part['text'] === 'string') positions.push(index)
+      }
+      if (positions.length === 1) return String((asRecord(value[positions[0]!]) as Record<string, unknown>)['text'])
+    }
+    return undefined
+  }
+  const text = textOf(content)
+  if (text === undefined) return undefined
+  if (measureWith(raw) < targetBytes) return undefined
+
+  const rebuild = (nextText: string): unknown => {
+    if (typeof content === 'string') return { ...record, content: nextText }
+    const parts = (content as unknown[]).map((part) => {
+      const partRecord = asRecord(part)
+      if (partRecord !== undefined && TEXT_PART_TYPES.has(asString(partRecord['type']).toLowerCase()) && typeof partRecord['text'] === 'string') {
+        return { ...partRecord, text: nextText }
+      }
+      return part
+    })
+    return { ...record, content: parts }
+  }
+  const piece = (keepChars: number): string => {
+    const head = Math.max(1, Math.floor(keepChars * 0.7))
+    const tail = Math.max(0, keepChars - head)
+    const cut = Math.max(0, text.length - keepChars)
+    const note = `\n\n[... 消息内容过长，已截断中间 ${cut} 个字符 ...]\n\n`
+    return text.slice(0, head) + note + (tail > 0 ? text.slice(text.length - tail) : '')
+  }
+
+  let low = 0
+  let high = text.length
+  let best: string | undefined
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2)
+    const candidate = piece(mid)
+    if (measureWith(rebuild(candidate)) < targetBytes) {
+      best = candidate
+      low = mid + 1
+    } else {
+      high = mid - 1
+    }
+  }
+  return best === undefined ? undefined : rebuild(best)
+}
 
 const SYSTEM_ROLES = new Set(['system', 'developer'])
 const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text'])
@@ -1442,8 +1598,8 @@ export async function runTraeAgentV3Chat(
 
   const toolInfo = toolSpecsOf(payload)
   let body: Record<string, unknown>
+  const imageIds: string[] = []
   try {
-    const imageIds: string[] = []
     if (Array.isArray(payload['messages'])) {
       for (const image of currentTurnImages(payload['messages'])) {
         try {
@@ -1467,8 +1623,36 @@ export async function runTraeAgentV3Chat(
     }
   }
 
-  const userInput = body['user_input'] as { messages?: Array<{ text_content?: unknown }> } | undefined
-  const promptBytes = Buffer.byteLength(String(userInput?.messages?.[0]?.text_content ?? ''))
+  const originalConversationId = body['conversation_id']
+  let promptBytes = agentV3PromptBytesOf(body)
+  if (promptBytes >= AGENT_V3_MAX_PROMPT_BYTES) {
+    const messages = Array.isArray(payload['messages']) ? payload['messages'] as unknown[] : []
+    if (messages.length > 0) {
+      const trimmed = trimMessagesToPromptBudget(
+        messages,
+        (msgs) => agentV3PromptBytesOf(buildAgentV3TaskBody({ ...payload, messages: msgs }, requested, credential, identity, toolInfo, imageIds)),
+        AGENT_V3_PROMPT_TARGET_BYTES,
+      )
+      if (trimmed.dropped > 0) {
+        try {
+          body = buildAgentV3TaskBody(
+            { ...payload, messages: [
+              { role: 'user', content: `[更早的 ${trimmed.dropped} 条历史消息因服务端请求体上限已省略]` },
+              ...trimmed.messages,
+            ] },
+            requested, credential, identity, toolInfo, imageIds,
+          )
+          if (originalConversationId !== undefined) body['conversation_id'] = originalConversationId
+          promptBytes = agentV3PromptBytesOf(body)
+          options.log?.('dsh-connect-trae: prompt trimmed to fit the gateway limit', {
+            promptBytes, dropped: trimmed.dropped, limit: AGENT_V3_MAX_PROMPT_BYTES,
+          })
+        } catch {
+          // 裁剪重建失败时退回下面的拒绝分支，保持原 prompt 字节数
+        }
+      }
+    }
+  }
   if (promptBytes >= AGENT_V3_MAX_PROMPT_BYTES) {
     return {
       ok: false,

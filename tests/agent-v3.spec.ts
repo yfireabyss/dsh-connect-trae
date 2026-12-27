@@ -607,6 +607,30 @@ describe('agent-v3 fallbacks and errors', () => {
     expect(result).toMatchObject({ ok: false, status: 429, kind: 'soft_rate' })
   })
 
+  it('trims the oldest history to fit under the gateway byte limit instead of failing', async () => {
+    const { fetchImpl, requests } = recordingFetch(() => agentV3Response([agentV3Event('turn_completion', {})]))
+    const client: TraeAgentV3Client = {
+      options: { credential: async () => credential, identity: async () => identity, route: 'solo' },
+      fetchImpl,
+    }
+    const big = 'x'.repeat(300_000)
+    const result = await runTraeAgentV3Chat(
+      client,
+      JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        messages: [
+          { role: 'user', content: big },
+          { role: 'assistant', content: big },
+          { role: 'user', content: 'last question' },
+        ],
+      }),
+      undefined,
+      'deepseek-v4.1-flash',
+    )
+    expect(result).toMatchObject({ ok: true })
+    expect(requests).toHaveLength(1)
+  })
+
   it('rejects an oversized prompt locally instead of letting it become a 4011 rate limit', async () => {
     let calls = 0
     const fetchImpl = (async () => { calls += 1; return new Response('{}', { status: 200 }) }) as unknown as typeof fetch
