@@ -4,6 +4,7 @@ import { Readable } from 'node:stream'
 import type { TraeCatalog } from './catalog.ts'
 import { TraeStreamFailure } from './upstream.ts'
 import type { TraeUpstreamClient, TraeUpstreamErrorKind } from './upstream.ts'
+import { isTraeRateLimitBody } from './trae-rate-limit.ts'
 
 export interface ShimLogger {
   warn(...args: unknown[]): void
@@ -250,9 +251,22 @@ export function createTraeShim(options: TraeShimOptions): TraeShim {
     let client: TraeUpstreamClient = route.client
     let accountId = pool === undefined ? undefined : await pool.prepare().catch(() => undefined)
     const tried: string[] = []
+    // 4011/access_rejected 既可能是账号级限流，也可能是整请求被拒（请求过大、
+    // 形态不被接受）。同一个请求在两个不同账号上拿到同样的 4011 → 请求本身
+    // 有问题，换号不会有用。此时既不该继续 failover，也不该把账号记成限流。
+    const requestRefusals: Array<{ accountId: string; message: string }> = []
+    const flushRefusals = async (): Promise<void> => {
+      if (pool === undefined) return
+      for (const refusal of requestRefusals) {
+        await pool.failed(refusal.accountId, 'soft_rate', refusal.message).catch(() => {})
+      }
+      requestRefusals.length = 0
+    }
     for (let attempt = 0; ; attempt += 1) {
       const result = await client.chatStream(raw, signal)
       if (result.ok) {
+        // 上一个账号的 4011 已被这个账号的成功证明是账号级的，现在才记账。
+        await flushRefusals()
         // The account is carried out with the stream because a failure can still
         // arrive AFTER this point (issue #85) and the pool has to hear about it
         // too — otherwise a throttled account that answers 200 and then fails
@@ -265,6 +279,33 @@ export function createTraeShim(options: TraeShimOptions): TraeShim {
         }
       }
       const retryable = pool !== undefined && !signal.aborted && FAILOVER_KINDS.has(result.kind)
+      const is4011 = result.kind === 'soft_rate' && isTraeRateLimitBody(result.message)
+      if (!is4011 && requestRefusals.length > 0) {
+        // 后续账号给出的是非 4011 结果：之前那些 4011 仍按普通限流记账。
+        await flushRefusals()
+      }
+      if (retryable && is4011) {
+        if (accountId !== undefined) {
+          requestRefusals.push({ accountId, message: result.message })
+        }
+        if (requestRefusals.length >= 2) {
+          // 同样的 4011 在两个账号上复现：请求级拒绝。不记账号、不换号，
+          // 以客户端错误结束，让调用方去压缩/修正请求，而不是空转号池。
+          const message = `${result.message} (same 4011/access_rejected on ${requestRefusals.length} accounts — request-level refusal, not an account limit)`
+          return { kind: 'failed', status: 400, code: 'client', message }
+        }
+        if (accountId !== undefined) tried.push(accountId)
+        const next = attempt + 1 >= MAX_POOL_ATTEMPTS ? undefined : await pool.next(tried).catch(() => undefined)
+        if (next === undefined) {
+          await flushRefusals()
+          const reason = await pool.shortfall(tried).catch(() => undefined)
+          const failed = { kind: 'failed' as const, status: STATUS_BY_KIND[result.kind], code: result.kind, message: result.message }
+          return reason === undefined ? failed : { ...failed, message: `${failed.message} (${reason})` }
+        }
+        client = next.client
+        accountId = next.accountId
+        continue
+      }
       // Only account-scoped failures are recorded: a bad model id is not evidence
       // that the account cannot serve, and writing it would exclude the account
       // from the pool permanently over one typo.

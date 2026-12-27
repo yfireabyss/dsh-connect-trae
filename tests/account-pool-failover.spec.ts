@@ -574,3 +574,63 @@ describe('issue #85: only account-scoped mid-stream failures reach the pool', ()
     expect(log).toEqual(['prepare'])
   })
 })
+
+/**
+ * 2026-12-27 20:52 事故回归：一个请求的 4011/access_rejected 被外层重试
+ * 依次打光 8 个账号（每个都被记成 rate-limited 并冷却 30 分钟）。
+ *
+ * 4011 既可能是账号级限流，也可能是整请求被拒（请求过大）。同一个请求在
+ * 两个不同账号上拿到同样的 4011，说明问题在请求本身：不能再换号，也不能
+ * 把账号写成限流；应以客户端错误结束，让调用方去压缩请求。
+ */
+describe('request-level 4011 refusal does not burn the pool', () => {
+  const refusal = (): TraeChatResult => ({
+    ok: false, status: 429, kind: 'soft_rate',
+    message: '{"code":4011,"message":"access_rejected [U002]"}',
+  })
+
+  it('stops after two accounts see the same 4011, records nothing, and returns a client error', async () => {
+    let handed = 0
+    const { pool, log } = recordingPool({
+      next: async tried => {
+        log.push(`next:${tried.join(',')}`)
+        handed += 1
+        return { accountId: `account-${handed}`, client: scriptedClient([refusal()]).client }
+      },
+    })
+    const shim = await startShim(scriptedClient([refusal()]).client, pool)
+
+    const response = await chat(shim)
+
+    // 请求级拒绝：不再把剩下的号都打一遍，也不把任何账号写成限流。
+    expect(response.status).toBe(400)
+    expect(log.filter(entry => entry.startsWith('failed:'))).toEqual([])
+    expect(handed).toBe(1)
+    expect(response.body).toContain('request-level refusal')
+    expect(response.body).toContain('access_rejected')
+  })
+
+  it('still records an account-level 4011 once a second account serves the request', async () => {
+    const first = scriptedClient([refusal()])
+    const second = scriptedClient([ok()])
+    const { pool, log } = recordingPool({ next: async tried => { log.push(`next:${tried.join(',')}`); return { accountId: 'account-b', client: second.client } } })
+    const shim = await startShim(first.client, pool)
+
+    const response = await chat(shim)
+
+    // 第二个号能服务 → 4011 只属于第一个号，照旧记成 soft_rate 并换号。
+    expect(response.status).toBe(200)
+    expect(log).toEqual(['prepare', 'next:account-a', 'failed:account-a:soft_rate'])
+  })
+
+  it('records the single account-level 4011 when no second account exists', async () => {
+    const { pool, log } = recordingPool()
+    const shim = await startShim(scriptedClient([refusal()]).client, pool)
+
+    const response = await chat(shim)
+
+    // 没有别的号可试：这仍是账号级证据，照旧返回 429 并记录。
+    expect(response.status).toBe(429)
+    expect(log).toEqual(['prepare', 'next:account-a', 'failed:account-a:soft_rate', 'shortfall:account-a'])
+  })
+})

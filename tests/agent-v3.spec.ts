@@ -773,3 +773,76 @@ describe('agent-v3 fallbacks and errors', () => {
       .toMatchObject({ verdict: 'auth' })
   })
 })
+
+/**
+ * 2026-12-27 事故回归：真正常驻的请求形态是 300+ 个工具声明 + 很长的历史。
+ * 守卫原先只量 `user_input.messages[0].text_content` 的未转义 UTF-8 字节，
+ * 但真正发给上游的是整包 JSON：prompt 在 `text_content` 与 `query`（再转义
+ * 一遍）各存一份，于是「prompt 看着 315KB」的请求整包其实超过了上游 1MiB
+ * 的 `user_input` 上限，被 4011 拒绝。
+ */
+describe('512KiB-class 4011 regression: the guard measures the serialized user_input', () => {
+  it('trims a 306-tool, long-history request so the serialized user_input stays under the limit', async () => {
+    const { fetchImpl, requests } = recordingFetch(() => agentV3Response([agentV3Event('turn_completion', {})]))
+    const client: TraeAgentV3Client = {
+      options: { credential: async () => credential, identity: async () => identity, route: 'solo' },
+      fetchImpl,
+    }
+    // 306 个声明得像真的工具（每个约 1.4KB，总 ~430KB，与事故里的 306 工具量级一致）
+    const tools = Array.from({ length: 306 }, (_, index) => ({
+      type: 'function',
+      function: {
+        name: `dsh_tool_${index}`,
+        description: `Tool ${index} of the DSH toolkit. `.repeat(20),
+        parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path'] },
+      },
+    }))
+    // 很长的历史，且文本里带大量换行 —— 换行在 JSON 里被转义成 \\n，这正是旧守卫漏算的膨胀源
+    const lines = 'line of prior work\n'.repeat(4000) + 'x'.repeat(80_000)
+    const messages: Array<Record<string, unknown>> = []
+    for (let index = 0; index < 60; index += 1) {
+      messages.push({ role: index % 2 === 0 ? 'user' : 'assistant', content: `#${index}\n${lines}` })
+    }
+    messages.push({ role: 'user', content: '继续。' })
+
+    const result = await runTraeAgentV3Chat(
+      client,
+      JSON.stringify({ model: 'deepseek-v4.1-flash', messages, tools }),
+      undefined,
+      'deepseek-v4.1-flash',
+    )
+
+    expect(result).toMatchObject({ ok: true })
+    // 主请求是最后一次发出的那个：必须通过守卫、真的发出去了，且整包 user_input 在上限内
+    const main = requests[requests.length - 1]!
+    expect(main.headers['x-request-pin']).toBeDefined()
+    const sent = JSON.parse(decryptAgentV3Body(main.body, main.headers['x-request-pin'] ?? '', main.headers['x-requested-at'] ?? '')) as Record<string, unknown>
+    const userInputBytes = Buffer.byteLength(JSON.stringify(sent['user_input']), 'utf8')
+    expect(userInputBytes).toBeLessThan(1_048_576)
+    // 工具一个都没被丢掉（全部工具归在 client 这个 server 下）
+    const servers = sent['mcp_tool_list'] as Array<{ tools?: unknown[] }>
+    const declared = servers.reduce((sum, server) => sum + (server.tools?.length ?? 0), 0)
+    expect(declared).toBeGreaterThanOrEqual(300)
+  })
+
+  it('rejects locally, and calls nothing, when the request is still oversized after trimming', async () => {
+    // 306 个工具自己就把预算占满了（每个 ~4KB，总 ~1.2MB 放不进 user_input），
+    // 单条消息又没有任何可截断的文本 —— 必须在本地拒绝，不能让 4011 出去烧号。
+    const { fetchImpl, requests } = recordingFetch(() => agentV3Response([agentV3Event('turn_completion', {})]))
+    const client: TraeAgentV3Client = {
+      options: { credential: async () => credential, identity: async () => identity, route: 'solo' },
+      fetchImpl,
+    }
+    const messages = [{ role: 'user', content: [{ type: 'image', data: 'z'.repeat(900_000) }] }]
+
+    const result = await runTraeAgentV3Chat(
+      client,
+      JSON.stringify({ model: 'deepseek-v4.1-flash', messages }),
+      undefined,
+      'deepseek-v4.1-flash',
+    )
+
+    expect(result).toMatchObject({ ok: false, status: 400, kind: 'client' })
+    expect(requests).toHaveLength(0)
+  })
+})

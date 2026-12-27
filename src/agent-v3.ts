@@ -52,21 +52,30 @@ const AVAILABLE_TERMINAL_TEXT = '<available_terminal>\nNo available terminals. R
 const AGENT_V3_AVAILABLE_TOOL_SLOTS = 16
 
 /**
- * Trae's agent-v3 gateway rejects a prompt whose UTF-8 length reaches 512 KiB
- * with HTTP 403 `{"code":4011,"message":"access_rejected [U002]"}` — the SAME
- * body a real rate limit returns (measured 2026-12-27: prompt 524000 bytes → 200,
- * 524288 bytes → 4011; the boundary is the flattened `user_input` text, tools
- * excluded). Left to the generic classifier that becomes `soft_rate`, which
- * benches the account for 30 minutes and can empty the whole pool over one
- * oversized conversation. The request is caught here, before it is sent, and
- * reported as a client-side context overflow so the host can compact instead.
+ * Trae's agent-v3 gateway rejects a request with HTTP 403
+ * `{"code":4011,"message":"access_rejected [U002]"}` — the SAME body a real
+ * rate limit returns — as soon as the SERIALIZED `user_input` object exceeds
+ * 1 MiB (measured 2026-12-27 with real accounts, live requests:
+ * `JSON.stringify(user_input)` 1048576 bytes → 200,
+ * 1048578 bytes → 403/4011). `user_input` repeats the flattened prompt twice
+ * (`messages[0].text_content` and `query`, the latter JSON-escaped), so a
+ * prompt that LOOKS like 524288 raw UTF-8 bytes can put 1 MiB on the wire.
+ * Measuring the raw `text_content` string missed exactly that case: the
+ * 2026-12-27 20:52 incident had a prompt of ~3.15 MB raw, was trimmed to
+ * ~315 KB raw, and STILL failed 4011 because escaped copies pushed the
+ * serialized `user_input` over 1 MiB — burning all 8 pooled accounts.
+ *
+ * Left to the generic classifier that becomes `soft_rate`, which benches the
+ * account and can empty the whole pool over one oversized conversation. The
+ * request is caught here, before it is sent, and reported as a client-side
+ * context overflow so the host can compact instead.
  */
-export const AGENT_V3_MAX_PROMPT_BYTES = 524288
-/** 裁剪目标字节数：留出 24 KiB 余量，避免卡在硬边界上。 */
-export const AGENT_V3_PROMPT_TARGET_BYTES = 500_000
+export const AGENT_V3_MAX_USER_INPUT_BYTES = 1_048_576
+/** 裁剪目标字节数：留出 ~68 KiB 余量，避免卡在硬边界上。 */
+export const AGENT_V3_PROMPT_TARGET_BYTES = 980_000
 
-/** 单次摘要请求的扁平 prompt 预算（低于网关 512 KiB 硬边界并留余量）。 */
-const AGENT_V3_SUMMARY_CHUNK_BYTES = 400_000
+/** 单次摘要请求的 user_input 预算（低于 1 MiB 硬边界并留余量）。 */
+const AGENT_V3_SUMMARY_CHUNK_BYTES = 800_000
 /** 摘要本身最终保留给模型的最大字节数，避免摘要挤掉近期对话。 */
 const AGENT_V3_SUMMARY_MAX_BYTES = 60_000
 const AGENT_V3_SUMMARY_INSTRUCTION = [
@@ -76,10 +85,14 @@ const AGENT_V3_SUMMARY_INSTRUCTION = [
   '只输出摘要正文，不要加标题或额外说明。',
 ].join('\n')
 
-/** 取构建后请求体里扁平化 prompt 的 UTF-8 字节数。 */
-function agentV3PromptBytesOf(body: Record<string, unknown>): number {
-  const userInput = body['user_input'] as { messages?: Array<{ text_content?: unknown }> } | undefined
-  return Buffer.byteLength(String(userInput?.messages?.[0]?.text_content ?? ''))
+/**
+ * 取构建后请求体里 `user_input` 序列化后的字节数。上游的 4011 边界就是
+ * 这个整体：`messages[0].text_content` 与 `query` 各带一遍 prompt，且
+ * `query` 里是 JSON 字符串（换行/引号等被转义后膨胀），还各有 id 等字段。
+ * 只量未转义的 text_content 会漏判。
+ */
+function agentV3UserInputBytesOf(body: Record<string, unknown>): number {
+  return Buffer.byteLength(JSON.stringify(body['user_input'] ?? null), 'utf8')
 }
 
 /**
@@ -88,9 +101,10 @@ function agentV3PromptBytesOf(body: Record<string, unknown>): number {
  * tool 结果一并丢弃，避免留下孤立的工具结果。至少保留最后一条非 system 消息
  * 以外的对话不会被删空；若单条最近消息本身就超预算，返回 dropped=0 由调用方拒绝。
  *
- * 这里做的是「按字节预算裁剪」而不是让 DSH 压缩：网关 512 KiB 是请求体字节上限，
- * 与模型 1M token 上下文窗口不是同一把尺，DSH 的 token 估算（字符数 ÷ 4）在
- * 中文内容下会比字节数晚撞线约 12 倍，等不到它自动压缩请求就已经被拒。
+ * 这里做的是「按字节预算裁剪」而不是让 DSH 压缩：网关对序列化后 `user_input`
+ * 的 1 MiB 上限是请求体字节（含转义与重复拷贝），与模型 1M token 上下文窗口
+ * 不是同一把尺，DSH 的 token 估算（字符数 ÷ 4）在中文内容下会比字节数晚撞线
+ * 约 12 倍，等不到它自动压缩请求就已经被拒。
  */
 export function trimMessagesToPromptBudget(
   messages: readonly unknown[],
@@ -242,7 +256,7 @@ async function summarizeDroppedHistory(
         { model, messages: [...msgs, { role: 'user', content: AGENT_V3_SUMMARY_INSTRUCTION }] } as Record<string, unknown>,
         model, credential, identity, emptyTools, [],
       )
-      return agentV3PromptBytesOf(body)
+      return agentV3UserInputBytesOf(body)
     } catch {
       return Number.MAX_SAFE_INTEGER
     }
@@ -1748,16 +1762,17 @@ export async function runTraeAgentV3Chat(
   }
 
   const originalConversationId = body['conversation_id']
-  let promptBytes = agentV3PromptBytesOf(body)
-  if (promptBytes >= AGENT_V3_MAX_PROMPT_BYTES) {
+  let promptBytes = agentV3UserInputBytesOf(body)
+  if (promptBytes >= AGENT_V3_MAX_USER_INPUT_BYTES) {
     const messages = Array.isArray(payload['messages']) ? payload['messages'] as unknown[] : []
     if (messages.length > 0) {
       const trimmed = trimMessagesToPromptBudget(
         messages,
-        (msgs) => agentV3PromptBytesOf(buildAgentV3TaskBody({ ...payload, messages: msgs }, requested, credential, identity, toolInfo, imageIds)),
+        (msgs) => agentV3UserInputBytesOf(buildAgentV3TaskBody({ ...payload, messages: msgs }, requested, credential, identity, toolInfo, imageIds)),
         AGENT_V3_PROMPT_TARGET_BYTES,
       )
       let historyPrefix: Record<string, unknown>[] = []
+      let historyNotice: Record<string, unknown> | undefined
       if (trimmed.dropped > 0) {
         const summary = await summarizeDroppedHistory(
           client, credential, identity, requested, trimmed.droppedMessages, signal,
@@ -1765,21 +1780,30 @@ export async function runTraeAgentV3Chat(
         if (summary !== undefined) {
           historyPrefix = [{ role: 'user', content: `[更早的 ${trimmed.dropped} 条历史消息已压缩为以下摘要，作为已确立的背景继续使用]\n${summary}` }]
         } else {
-          historyPrefix = [{ role: 'user', content: `[更早的 ${trimmed.dropped} 条历史消息因服务端请求体上限已省略]` }]
+          historyNotice = { role: 'user', content: `[更早的 ${trimmed.dropped} 条历史消息因服务端请求体上限已省略]` }
         }
       }
-      try {
-        const rebuilt = buildAgentV3TaskBody(
-          { ...payload, messages: [...historyPrefix, ...trimmed.messages] },
+      // 摘要前缀也会被 prompt 的重复副本放大（text_content 与 query 各一份，
+      // 转义后更甚）。裁剪目标留的余量不一定够它，因此摘要前缀放不下时
+      // 退回简短提示，再不行就干脆不加前缀 —— 绝不重新越过上限。
+      const buildWithPrefix = (prefix: readonly Record<string, unknown>[]): Record<string, unknown> =>
+        buildAgentV3TaskBody(
+          { ...payload, messages: [...prefix, ...trimmed.messages] },
           requested, credential, identity, toolInfo, imageIds,
         )
-        const rebuiltBytes = agentV3PromptBytesOf(rebuilt)
+      try {
+        let rebuilt = buildWithPrefix(historyPrefix)
+        let rebuiltBytes = agentV3UserInputBytesOf(rebuilt)
+        if (rebuiltBytes >= AGENT_V3_MAX_USER_INPUT_BYTES && historyPrefix.length > 0) {
+          rebuilt = buildWithPrefix(historyNotice === undefined ? [] : [historyNotice])
+          rebuiltBytes = agentV3UserInputBytesOf(rebuilt)
+        }
         if (rebuiltBytes < promptBytes) {
           body = rebuilt
           if (originalConversationId !== undefined) body['conversation_id'] = originalConversationId
           promptBytes = rebuiltBytes
           options.log?.('dsh-connect-trae: prompt trimmed to fit the gateway limit', {
-            promptBytes, dropped: trimmed.dropped, truncated: trimmed.truncated, limit: AGENT_V3_MAX_PROMPT_BYTES,
+            promptBytes, dropped: trimmed.dropped, truncated: trimmed.truncated, limit: AGENT_V3_MAX_USER_INPUT_BYTES,
           })
         }
       } catch {
@@ -1787,12 +1811,12 @@ export async function runTraeAgentV3Chat(
       }
     }
   }
-  if (promptBytes >= AGENT_V3_MAX_PROMPT_BYTES) {
+  if (promptBytes >= AGENT_V3_MAX_USER_INPUT_BYTES) {
     return {
       ok: false,
       status: 400,
       kind: 'client',
-      message: `prompt is too large for this model context window (${promptBytes} bytes >= ${AGENT_V3_MAX_PROMPT_BYTES} bytes)`,
+      message: `prompt is too large for this model context window (${promptBytes} bytes >= ${AGENT_V3_MAX_USER_INPUT_BYTES} bytes)`,
     }
   }
 
