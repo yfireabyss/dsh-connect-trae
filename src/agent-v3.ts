@@ -51,6 +51,18 @@ const AVAILABLE_TERMINAL_TEXT = '<available_terminal>\nNo available terminals. R
 /** Trae CN 2026-12-26 rejects short available_tool_list values with 4011. */
 const AGENT_V3_AVAILABLE_TOOL_SLOTS = 16
 
+/**
+ * Trae's agent-v3 gateway rejects a prompt whose UTF-8 length reaches 512 KiB
+ * with HTTP 403 `{"code":4011,"message":"access_rejected [U002]"}` — the SAME
+ * body a real rate limit returns (measured 2026-12-27: prompt 524000 bytes → 200,
+ * 524288 bytes → 4011; the boundary is the flattened `user_input` text, tools
+ * excluded). Left to the generic classifier that becomes `soft_rate`, which
+ * benches the account for 30 minutes and can empty the whole pool over one
+ * oversized conversation. The request is caught here, before it is sent, and
+ * reported as a client-side context overflow so the host can compact instead.
+ */
+export const AGENT_V3_MAX_PROMPT_BYTES = 524288
+
 const SYSTEM_ROLES = new Set(['system', 'developer'])
 const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text'])
 const IMAGE_PART_TYPES = new Set(['image_url', 'image', 'input_image'])
@@ -1452,6 +1464,17 @@ export async function runTraeAgentV3Chat(
       status: 400,
       kind: 'client',
       message: error instanceof Error ? error.message : String(error),
+    }
+  }
+
+  const userInput = body['user_input'] as { messages?: Array<{ text_content?: unknown }> } | undefined
+  const promptBytes = Buffer.byteLength(String(userInput?.messages?.[0]?.text_content ?? ''))
+  if (promptBytes >= AGENT_V3_MAX_PROMPT_BYTES) {
+    return {
+      ok: false,
+      status: 400,
+      kind: 'client',
+      message: `prompt is too large for this model context window (${promptBytes} bytes >= ${AGENT_V3_MAX_PROMPT_BYTES} bytes)`,
     }
   }
 

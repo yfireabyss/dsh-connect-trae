@@ -607,6 +607,25 @@ describe('agent-v3 fallbacks and errors', () => {
     expect(result).toMatchObject({ ok: false, status: 429, kind: 'soft_rate' })
   })
 
+  it('rejects an oversized prompt locally instead of letting it become a 4011 rate limit', async () => {
+    let calls = 0
+    const fetchImpl = (async () => { calls += 1; return new Response('{}', { status: 200 }) }) as unknown as typeof fetch
+    const client: TraeAgentV3Client = {
+      options: { credential: async () => credential, identity: async () => identity, route: 'solo' },
+      fetchImpl,
+    }
+    const huge = 'x'.repeat(600_000)
+    const result = await runTraeAgentV3Chat(
+      client,
+      JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: huge }] }),
+      undefined,
+      'deepseek-v4.1-flash',
+    )
+    expect(result).toMatchObject({ ok: false, status: 400, kind: 'client' })
+    expect((result as { message: string }).message).toMatch(/too large for this model context window/)
+    expect(calls).toBe(0)
+  })
+
   it('does not misclassify HTTP 403 access_rejected as a rejected login', async () => {
     const { fetchImpl } = recordingFetch(() => new Response(
       JSON.stringify({ code: 4011, message: 'access_rejected [U002]' }),
