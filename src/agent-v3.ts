@@ -85,7 +85,7 @@ export function trimMessagesToPromptBudget(
   messages: readonly unknown[],
   measure: (msgs: readonly unknown[]) => number,
   targetBytes: number,
-): { messages: unknown[]; dropped: number } {
+): { messages: unknown[]; dropped: number; truncated: boolean } {
   const isSystem = (raw: unknown): boolean => {
     const record = asRecord(raw)
     return record !== undefined && SYSTEM_ROLES.has(asString(record['role']).trim().toLowerCase())
@@ -140,23 +140,24 @@ export function trimMessagesToPromptBudget(
   }
   // 最后只剩一条非 system 消息仍然超预算时（例如用户一次贴了超大文件），
   // 只截断这一条的内容（保留头尾），而不是把整次请求拒掉。
+  let truncated = false
   if (measure(kept) >= targetBytes) {
     const index = kept.findIndex((raw) => !isSystem(raw))
     if (index >= 0) {
       const record = asRecord(kept[index])
       if (record !== undefined) {
-        const truncated = truncateOversizedMessage(kept[index]!, (current) => {
+        const cut = truncateOversizedMessage(kept[index]!, (current) => {
           const candidate = kept.with(index, current)
           return measure(candidate)
         }, targetBytes)
-        if (truncated !== undefined) {
-          kept[index] = truncated
-          dropped += 0
+        if (cut !== undefined) {
+          kept[index] = cut
+          truncated = true
         }
       }
     }
   }
-  return { messages: kept, dropped }
+  return { messages: kept, dropped, truncated }
 }
 
 /** 把一条消息的文本内容保留头尾、截断中间，直到 measure 低于 targetBytes。 */
@@ -1633,23 +1634,27 @@ export async function runTraeAgentV3Chat(
         (msgs) => agentV3PromptBytesOf(buildAgentV3TaskBody({ ...payload, messages: msgs }, requested, credential, identity, toolInfo, imageIds)),
         AGENT_V3_PROMPT_TARGET_BYTES,
       )
-      if (trimmed.dropped > 0) {
-        try {
-          body = buildAgentV3TaskBody(
-            { ...payload, messages: [
-              { role: 'user', content: `[更早的 ${trimmed.dropped} 条历史消息因服务端请求体上限已省略]` },
-              ...trimmed.messages,
-            ] },
-            requested, credential, identity, toolInfo, imageIds,
-          )
+      try {
+        const rebuilt = buildAgentV3TaskBody(
+          { ...payload, messages: [
+            ...trimmed.dropped > 0
+              ? [{ role: 'user', content: `[更早的 ${trimmed.dropped} 条历史消息因服务端请求体上限已省略]` }]
+              : [],
+            ...trimmed.messages,
+          ] },
+          requested, credential, identity, toolInfo, imageIds,
+        )
+        const rebuiltBytes = agentV3PromptBytesOf(rebuilt)
+        if (rebuiltBytes < promptBytes) {
+          body = rebuilt
           if (originalConversationId !== undefined) body['conversation_id'] = originalConversationId
-          promptBytes = agentV3PromptBytesOf(body)
+          promptBytes = rebuiltBytes
           options.log?.('dsh-connect-trae: prompt trimmed to fit the gateway limit', {
-            promptBytes, dropped: trimmed.dropped, limit: AGENT_V3_MAX_PROMPT_BYTES,
+            promptBytes, dropped: trimmed.dropped, truncated: trimmed.truncated, limit: AGENT_V3_MAX_PROMPT_BYTES,
           })
-        } catch {
-          // 裁剪重建失败时退回下面的拒绝分支，保持原 prompt 字节数
         }
+      } catch {
+        // 裁剪重建失败时退回下面的拒绝分支，保持原 prompt 字节数
       }
     }
   }

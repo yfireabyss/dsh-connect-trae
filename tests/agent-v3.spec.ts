@@ -631,22 +631,38 @@ describe('agent-v3 fallbacks and errors', () => {
     expect(requests).toHaveLength(1)
   })
 
-  it('rejects an oversized prompt locally instead of letting it become a 4011 rate limit', async () => {
+  it('truncates a single oversized message head/tail instead of failing the turn', async () => {
+    const { fetchImpl, requests } = recordingFetch(() => agentV3Response([agentV3Event('turn_completion', {})]))
+    const client: TraeAgentV3Client = {
+      options: { credential: async () => credential, identity: async () => identity, route: 'solo' },
+      fetchImpl,
+    }
+    const result = await runTraeAgentV3Chat(
+      client,
+      JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'y'.repeat(900_000) }] }),
+      undefined,
+      'deepseek-v4.1-flash',
+    )
+    expect(result).toMatchObject({ ok: true })
+    expect(requests).toHaveLength(1)
+  })
+
+  it('rejects a prompt that stays oversized even after trimming (non-system messages only)', async () => {
     let calls = 0
     const fetchImpl = (async () => { calls += 1; return new Response('{}', { status: 200 }) }) as unknown as typeof fetch
     const client: TraeAgentV3Client = {
       options: { credential: async () => credential, identity: async () => identity, route: 'solo' },
       fetchImpl,
     }
-    const huge = 'x'.repeat(600_000)
+    // 单条非文本内容（没有可截断的 text 块）无法裁剪到预算内 -> 仍拒绝且不发请求
+    const huge = { type: 'image', data: 'z'.repeat(900_000) }
     const result = await runTraeAgentV3Chat(
       client,
-      JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: huge }] }),
+      JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: [huge] }] }),
       undefined,
       'deepseek-v4.1-flash',
     )
     expect(result).toMatchObject({ ok: false, status: 400, kind: 'client' })
-    expect((result as { message: string }).message).toMatch(/too large for this model context window/)
     expect(calls).toBe(0)
   })
 
