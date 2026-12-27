@@ -628,7 +628,36 @@ describe('agent-v3 fallbacks and errors', () => {
       'deepseek-v4.1-flash',
     )
     expect(result).toMatchObject({ ok: true })
-    expect(requests).toHaveLength(1)
+    // 被裁掉的历史会先发给上游做一次摘要，再发主请求
+    expect(requests).toHaveLength(2)
+  })
+
+  it('summarizes the dropped history into the prompt when history overflows', async () => {
+    const { fetchImpl, requests } = recordingFetch(() => agentV3Response([
+      agentV3Event('output', { response: '摘要：此前的工作内容。' }),
+      agentV3Event('turn_completion', {}),
+    ]))
+    const client: TraeAgentV3Client = {
+      options: { credential: async () => credential, identity: async () => identity, route: 'solo' },
+      fetchImpl,
+    }
+    const big = 'z'.repeat(300_000)
+    const result = await runTraeAgentV3Chat(
+      client,
+      JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        messages: [
+          { role: 'user', content: big },
+          { role: 'assistant', content: big },
+          { role: 'user', content: '继续' },
+        ],
+      }),
+      undefined,
+      'deepseek-v4.1-flash',
+    )
+    expect(result).toMatchObject({ ok: true })
+    // 第一次是摘要请求，第二次是带摘要的主请求
+    expect(requests.length).toBeGreaterThanOrEqual(2)
   })
 
   it('truncates a single oversized message head/tail instead of failing the turn', async () => {
@@ -644,6 +673,7 @@ describe('agent-v3 fallbacks and errors', () => {
       'deepseek-v4.1-flash',
     )
     expect(result).toMatchObject({ ok: true })
+    // 单条消息没有可丢弃的历史，不发摘要请求
     expect(requests).toHaveLength(1)
   })
 

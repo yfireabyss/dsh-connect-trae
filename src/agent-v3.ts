@@ -65,6 +65,17 @@ export const AGENT_V3_MAX_PROMPT_BYTES = 524288
 /** 裁剪目标字节数：留出 24 KiB 余量，避免卡在硬边界上。 */
 export const AGENT_V3_PROMPT_TARGET_BYTES = 500_000
 
+/** 单次摘要请求的扁平 prompt 预算（低于网关 512 KiB 硬边界并留余量）。 */
+const AGENT_V3_SUMMARY_CHUNK_BYTES = 400_000
+/** 摘要本身最终保留给模型的最大字节数，避免摘要挤掉近期对话。 */
+const AGENT_V3_SUMMARY_MAX_BYTES = 60_000
+const AGENT_V3_SUMMARY_INSTRUCTION = [
+  '你正在为一段更早的对话历史生成交接摘要，供后续继续任务时使用。',
+  '请用简体中文输出纯文本，不要调用任何工具，不要编造未出现的信息。',
+  '包括：已完成的工作与关键决定、重要约束与用户偏好、尚未完成的事项、继续所需的关键数据/路径/命令。',
+  '只输出摘要正文，不要加标题或额外说明。',
+].join('\n')
+
 /** 取构建后请求体里扁平化 prompt 的 UTF-8 字节数。 */
 function agentV3PromptBytesOf(body: Record<string, unknown>): number {
   const userInput = body['user_input'] as { messages?: Array<{ text_content?: unknown }> } | undefined
@@ -85,7 +96,7 @@ export function trimMessagesToPromptBudget(
   messages: readonly unknown[],
   measure: (msgs: readonly unknown[]) => number,
   targetBytes: number,
-): { messages: unknown[]; dropped: number; truncated: boolean } {
+): { messages: unknown[]; dropped: number; truncated: boolean; droppedMessages: unknown[] } {
   const isSystem = (raw: unknown): boolean => {
     const record = asRecord(raw)
     return record !== undefined && SYSTEM_ROLES.has(asString(record['role']).trim().toLowerCase())
@@ -106,6 +117,7 @@ export function trimMessagesToPromptBudget(
 
   const kept = [...messages]
   let dropped = 0
+  const droppedMessages: unknown[] = []
   for (let guard = 0; guard < 512; guard += 1) {
     const positions: number[] = []
     for (let i = 0; i < kept.length; i += 1) if (!isSystem(kept[i])) positions.push(i)
@@ -124,7 +136,11 @@ export function trimMessagesToPromptBudget(
     }
     if (dropIndices.length === 0) break
     const removedIds = new Set<string>()
-    for (const pos of dropIndices) for (const id of toolCallIdsOf(kept[pos])) removedIds.add(id)
+    for (const pos of dropIndices) {
+      const droppedMessage = kept[pos]
+      if (droppedMessage !== undefined) droppedMessages.push(droppedMessage)
+      for (const id of toolCallIdsOf(droppedMessage)) removedIds.add(id)
+    }
     for (let i = dropIndices.length - 1; i >= 0; i -= 1) kept.splice(dropIndices[i]!, 1)
     if (removedIds.size > 0) {
       for (let i = kept.length - 1; i >= 0; i -= 1) {
@@ -157,7 +173,114 @@ export function trimMessagesToPromptBudget(
       }
     }
   }
-  return { messages: kept, dropped, truncated }
+  return { messages: kept, dropped, truncated, droppedMessages }
+}
+
+/**
+ * 把要丢弃的历史消息分块，使每块的扁平 prompt 都落在摘要预算内。
+ * 单条就超过预算的消息先做头尾截断再放入独立块。
+ */
+function chunkHistoryForSummary(
+  messages: readonly unknown[],
+  measure: (msgs: readonly unknown[]) => number,
+  chunkBytes: number,
+): unknown[][] {
+  const chunks: unknown[][] = []
+  let current: unknown[] = []
+  for (const message of messages) {
+    const candidate = [...current, message]
+    if (current.length === 0 || measure(candidate) < chunkBytes) {
+      current = candidate
+      continue
+    }
+    chunks.push(current)
+    current = [message]
+  }
+  if (current.length > 0) chunks.push(current)
+  return chunks.map((chunk) => {
+    if (chunk.length === 1 && measure(chunk) >= chunkBytes) {
+      const cut = truncateOversizedMessage(chunk[0], (candidate) => measure([candidate]), chunkBytes)
+      if (cut !== undefined) return [cut]
+    }
+    return chunk
+  })
+}
+
+async function collectAgentV3Text(response: Response): Promise<string> {
+  const translated = translateAgentV3Response(response, new Set())
+  const raw = await translated.text()
+  const parts: string[] = []
+  for (const line of raw.split('\n')) {
+    if (!line.startsWith('data: ')) continue
+    try {
+      const delta = asRecord(JSON.parse(line.slice(6)) as unknown)
+      const text = delta === undefined ? '' : asString(delta['response'])
+      if (text !== '') parts.push(text)
+    } catch {
+      // 忽略非 JSON 的 SSE 行
+    }
+  }
+  return parts.join('').trim()
+}
+
+/**
+ * 请求上游把被裁剪掉的历史消息压缩成摘要。失败/超时返回 undefined，
+ * 调用方退回不带摘要的提示而不影响本轮请求。
+ */
+async function summarizeDroppedHistory(
+  client: TraeAgentV3Client,
+  credential: TraeCredential,
+  identity: TraeIdentity,
+  model: string,
+  droppedMessages: readonly unknown[],
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const emptyTools: AgentV3ToolInfo = { servers: [], names: {}, allowed: new Set(), available: [] }
+  const measure = (msgs: readonly unknown[]): number => {
+    try {
+      const body = buildAgentV3TaskBody(
+        { model, messages: [...msgs, { role: 'user', content: AGENT_V3_SUMMARY_INSTRUCTION }] } as Record<string, unknown>,
+        model, credential, identity, emptyTools, [],
+      )
+      return agentV3PromptBytesOf(body)
+    } catch {
+      return Number.MAX_SAFE_INTEGER
+    }
+  }
+  const summarizeChunk = async (chunk: readonly unknown[]): Promise<string | undefined> => {
+    try {
+      const payload = {
+        model,
+        messages: [...chunk, { role: 'user', content: AGENT_V3_SUMMARY_INSTRUCTION }],
+      }
+      const body = buildAgentV3TaskBody(payload as Record<string, unknown>, model, credential, identity, emptyTools, [])
+      const encrypted = encryptAgentV3Body(JSON.stringify(body))
+      const headers = buildAgentV3Headers(credential, identity, encrypted.pin, encrypted.requestedAt)
+      const response = await client.fetchImpl(traeEndpoint(TRAE_AGENT_V3_ORIGIN, TRAE_CN_AGENT_TASK_PATH), {
+        method: 'POST', headers, body: encrypted.body, signal: signal ?? AbortSignal.timeout(120_000),
+      })
+      if (!response.ok) return undefined
+      const text = await collectAgentV3Text(response)
+      return text === '' ? undefined : text
+    } catch {
+      return undefined
+    }
+  }
+
+  const chunks = chunkHistoryForSummary(droppedMessages, measure, AGENT_V3_SUMMARY_CHUNK_BYTES)
+  if (chunks.length === 0) return undefined
+  const summaries: string[] = []
+  for (const chunk of chunks) {
+    const summary = await summarizeChunk(chunk)
+    if (summary === undefined) return undefined
+    summaries.push(summary)
+  }
+  let combined = summaries.join('\n\n')
+  if (summaries.length > 1 && Buffer.byteLength(combined, 'utf8') > AGENT_V3_SUMMARY_MAX_BYTES) {
+    const merged = await summarizeChunk([{ role: 'user', content: `以下多段摘要请合并为一份：\n\n${combined}` }])
+    if (merged !== undefined && merged !== '') combined = merged
+  }
+  return combined === '' ? undefined : combined
 }
 
 /** 把一条消息的文本内容保留头尾、截断中间，直到 measure 低于 targetBytes。 */
@@ -1634,14 +1757,20 @@ export async function runTraeAgentV3Chat(
         (msgs) => agentV3PromptBytesOf(buildAgentV3TaskBody({ ...payload, messages: msgs }, requested, credential, identity, toolInfo, imageIds)),
         AGENT_V3_PROMPT_TARGET_BYTES,
       )
+      let historyPrefix: Record<string, unknown>[] = []
+      if (trimmed.dropped > 0) {
+        const summary = await summarizeDroppedHistory(
+          client, credential, identity, requested, trimmed.droppedMessages, signal,
+        ).catch(() => undefined)
+        if (summary !== undefined) {
+          historyPrefix = [{ role: 'user', content: `[更早的 ${trimmed.dropped} 条历史消息已压缩为以下摘要，作为已确立的背景继续使用]\n${summary}` }]
+        } else {
+          historyPrefix = [{ role: 'user', content: `[更早的 ${trimmed.dropped} 条历史消息因服务端请求体上限已省略]` }]
+        }
+      }
       try {
         const rebuilt = buildAgentV3TaskBody(
-          { ...payload, messages: [
-            ...trimmed.dropped > 0
-              ? [{ role: 'user', content: `[更早的 ${trimmed.dropped} 条历史消息因服务端请求体上限已省略]` }]
-              : [],
-            ...trimmed.messages,
-          ] },
+          { ...payload, messages: [...historyPrefix, ...trimmed.messages] },
           requested, credential, identity, toolInfo, imageIds,
         )
         const rebuiltBytes = agentV3PromptBytesOf(rebuilt)
